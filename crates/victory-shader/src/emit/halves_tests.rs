@@ -3408,3 +3408,109 @@ fn wave64_prefix_sums_and_lds_exchange_in_halves_match_a_cpu_reference() {
     assert!(!runs.is_empty() && runs.values().all(|&n| n == ran), "{runs:?}");
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
+
+/// A waterfall loop over a per-lane key (the console compiler's loop for a
+/// value that may differ between lanes, such as a descriptor index): each
+/// round takes the first remaining lane's key (`v_readfirstlane_b32`), runs
+/// the lanes with that key (`v_cmp_eq_u32`, `s_and_saveexec_b64`), counts
+/// them (`s_bcnt1_i32_b64` of EXEC) and drops them from EXEC (`s_xor_b64`)
+/// until none remain (`s_cbranch_execnz`). Per thread: its key (the top
+/// three bits of its seeded hash), the round that ran it and how many lanes
+/// of its console wave ran in that round.
+fn waterfall(c: &Compaction) -> Vec<u32> {
+    let sop2 = |op: u32, sdst: u32, s0: u32, s1: u32| 0x8000_0000 | op << 23 | sdst << 16 | s1 << 8 | s0;
+    let vopc = |op: u32, src0: u32, vsrc1: u32| 0x7C00_0000 | op << 17 | vsrc1 << 9 | src0;
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    for (s, k) in [(8, c.k1), (9, c.k2)] {
+        w.extend([sop1(s, 0x03, 255), k]); // s_mov_b32 s, literal
+    }
+    w.extend(vop3(1, 0x169, 256, 8, 0)); // v_mul_lo_u32 v1, v0, s8
+    w.push(vop2(2, 0x16, 128 + 13, 1)); // v_lshrrev_b32 v2, 13, v1
+    w.push(vop2(1, 0x1D, 257, 2)); // v_xor_b32 v1, v1, v2
+    w.extend(vop3(1, 0x169, 257, 9, 0)); // v_mul_lo_u32 v1, v1, s9
+    w.push(vop2(7, 0x16, 128 + 29, 1)); // v_lshrrev_b32 v7, 29, v1: the key
+    w.push(sop1(30, 0x04, 126)); // s_mov_b64 s[30:31], exec
+    w.push(sop1(32, 0x03, 128)); // s_mov_b32 s32, 0
+    // The loop: nine words.
+    w.push(vop1(33, 0x02, 256 + 7)); // v_readfirstlane_b32 s33, v7
+    w.push(vopc(0xC2, 33, 7)); // v_cmp_eq_u32 vcc, s33, v7
+    w.push(sop1(34, 0x24, 106)); // s_and_saveexec_b64 s[34:35], vcc
+    w.push(sop1(36, 0x10, 126)); // s_bcnt1_i32_b64 s36, exec
+    w.push(vop1(9, 0x01, 36)); // v_mov_b32 v9, s36
+    w.push(vop1(8, 0x01, 32)); // v_mov_b32 v8, s32
+    w.push(sop2(0x13, 126, 34, 126)); // s_xor_b64 exec, s[34:35], exec
+    w.push(sop2(0x00, 32, 32, 129)); // s_add_u32 s32, s32, 1
+    w.push(0xBF89_FFF7); // s_cbranch_execnz -9
+    w.push(sop1(126, 0x04, 30)); // s_mov_b64 exec, s[30:31]
+    for (vdata, slot) in [(7, 0), (8, 1), (9, 2)] {
+        w.extend(store(vdata, 4 * slot));
+    }
+    w.push(S_ENDPGM);
+    w
+}
+
+/// What [`waterfall`] stores, per thread, from the definitions alone.
+fn waterfall_reference(c: &Compaction, threads: u32) -> Vec<u32> {
+    let mut out = vec![0; threads as usize * 3];
+    for wave in 0..threads / 64 {
+        let key: Vec<u32> = (wave * 64..wave * 64 + 64).map(|t| c.hash(t) >> 29).collect();
+        let mut remaining = u64::MAX;
+        let mut round = 0;
+        while remaining != 0 {
+            let k = key[remaining.trailing_zeros() as usize];
+            let ran: Vec<usize> = (0..64).filter(|&l| remaining >> l & 1 != 0 && key[l] == k).collect();
+            for &l in &ran {
+                let at = (wave as usize * 64 + l) * 3;
+                out[at..at + 3].copy_from_slice(&[k, round, ran.len() as u32]);
+                remaining &= !(1u64 << l);
+            }
+            round += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn the_waterfall_program_is_what_its_comments_say() {
+    let words = waterfall(&Compaction::new(1));
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let insts = gfx10::decode(&code).expect("decodes");
+    let names: Vec<&str> = insts.iter().map(|i| i.name().unwrap_or("?")).skip(14).take(10).collect();
+    assert_eq!(
+        names,
+        [
+            "v_readfirstlane_b32", "v_cmp_eq_u32", "s_and_saveexec_b64", "s_bcnt1_i32_b64",
+            "v_mov_b32", "v_mov_b32", "s_xor_b64", "s_add_u32", "s_cbranch_execnz", "s_mov_b64",
+        ]
+    );
+}
+
+#[test]
+fn wave64_waterfall_loops_in_halves_match_a_cpu_reference() {
+    if Host::each_hardware().is_empty() {
+        eprintln!("wave64 waterfall: no hardware adapter; SKIPPED, nothing compared");
+        return;
+    }
+    let (mut failed, mut runs, mut ran) = (Vec::new(), std::collections::BTreeMap::new(), 0);
+    for seed in 1..=8u32 {
+        let c = Compaction::new(seed);
+        for threads in [64u32, 128] {
+            let want = waterfall_reference(&c, threads);
+            let (wrong, adapters) = compared_runs(&waterfall(&c), threads, 0, 3, &want, &[WaveForm::Halves]);
+            for a in adapters {
+                *runs.entry(a).or_insert(0u32) += 1;
+            }
+            if !wrong.is_empty() {
+                failed.push(format!(
+                    "seed {seed}, {threads} threads:\n{}",
+                    wrong.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+                ));
+            }
+            ran += 1;
+        }
+    }
+    eprintln!("wave64 waterfall: {ran} programs; dispatches compared per adapter: {runs:?}");
+    assert!(!runs.is_empty() && runs.values().all(|&n| n == ran), "{runs:?}");
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
