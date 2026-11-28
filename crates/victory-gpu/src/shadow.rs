@@ -562,6 +562,8 @@ impl Shadow {
             }
         };
         if let Some((offset, bytes)) = written {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TrimmedWriteBytes, (n - bytes.len()) as u64);
             let _writing = crate::watch::writing(from, n);
             crate::host::write_mapped((from + offset) as *mut u8, bytes.as_ptr(), bytes.len());
         }
