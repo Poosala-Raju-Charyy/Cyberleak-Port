@@ -3514,3 +3514,133 @@ fn wave64_waterfall_loops_in_halves_match_a_cpu_reference() {
     assert!(!runs.is_empty() && runs.values().all(|&n| n == ran), "{runs:?}");
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
+
+/// The whole-wave reduction a bounding-volume builder runs for a node's box
+/// along one axis: `v0` reduced by `v_min_f32` (`max`: `v_max_f32`) over
+/// every lane of the console wave into `v2`, as the console compiler expands
+/// `WaveActiveMin`/`WaveActiveMax`: the identity `ident` (in `s6`) put into
+/// the inactive lanes, row scans by DPP `row_shr`, then the four rows'
+/// last lanes read with `v_readlane_b32` and combined. It writes `s[0:5]`
+/// and `v1`, `v2`.
+fn reduction_section(max: bool, ident: u32) -> Vec<u32> {
+    use crate::ir::EXEC;
+    let op = if max { 0x10 } else { 0x0F };
+    let mut w = vec![sop1(6, 0x03, 255), ident]; // s_mov_b32 s6, identity
+    w.push(sop1(0, 0x25, 193)); // s_or_saveexec_b64 s[0:1], -1
+    w.extend(vop3(1, 0x101, 6, 256, 0)); // v_cndmask_b32 v1, s6, v0, s[0:1]
+    for shift in [1u16, 2, 4, 8] {
+        w.push(vop2(1, op, 0xFA, 1)); // v_min/max_f32 v1, v1, v1 row_shr:shift
+        w.push(dpp16(1, 0x110 + shift));
+    }
+    for (s, lane) in [(2u8, 15u16), (3, 31), (4, 47), (5, 63)] {
+        w.extend(vop3(s, 0x360, 257, 128 + lane, 0)); // v_readlane_b32 s, v1, lane
+    }
+    w.push(sop1(EXEC, 0x04, 0)); // s_mov_b64 exec, s[0:1]
+    w.push(vop1(2, 0x01, 2)); // v_mov_b32 v2, s2
+    for s in [3u32, 4, 5] {
+        w.push(vop2(2, op as u8, s as u16, 2)); // v_min/max_f32 v2, s, v2
+    }
+    w
+}
+
+/// Per thread, the x extent of a synthetic triangle and the box of its
+/// console wave: each thread's three vertex x coordinates are
+/// `32768 - n` for three 16-bit fields `n` of its seeded hash (exact in
+/// f32); it stores its triangle's minimum and maximum x and the wave's
+/// (see [`reduction_section`]), as bits.
+fn bounds(c: &Compaction) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    for (s, k) in [(8, c.k1), (9, c.k2), (10, 0xFFFF), (7, 32768f32.to_bits())] {
+        w.extend([sop1(s, 0x03, 255), k]); // s_mov_b32 s, literal
+    }
+    w.extend(vop3(1, 0x169, 256, 8, 0)); // v_mul_lo_u32 v1, v0, s8
+    w.push(vop2(2, 0x16, 128 + 13, 1)); // v_lshrrev_b32 v2, 13, v1
+    w.push(vop2(1, 0x1D, 257, 2)); // v_xor_b32 v1, v1, v2
+    w.extend(vop3(1, 0x169, 257, 9, 0)); // v_mul_lo_u32 v1, v1, s9
+    w.push(vop2(3, 0x1B, 10, 1)); // v_and_b32 v3, s10, v1: bits 0-15
+    w.push(vop2(4, 0x16, 128 + 8, 1)); // v_lshrrev_b32 v4, 8, v1
+    w.push(vop2(4, 0x1B, 10, 4)); // v_and_b32 v4, s10, v4: bits 8-23
+    w.push(vop2(5, 0x16, 128 + 16, 1)); // v_lshrrev_b32 v5, 16, v1: bits 16-31
+    for v in [3u8, 4, 5] {
+        w.push(vop1(v, 0x06, 256 + u16::from(v))); // v_cvt_f32_u32 v, v
+        w.push(vop2(v, 0x04, 7, v)); // v_sub_f32 v, s7, v: 32768 - n
+    }
+    w.push(vop2(6, 0x0F, 259, 4)); // v_min_f32 v6, v3, v4
+    w.push(vop2(6, 0x0F, 262, 5)); // v_min_f32 v6, v6, v5
+    w.push(vop2(7, 0x10, 259, 4)); // v_max_f32 v7, v3, v4
+    w.push(vop2(7, 0x10, 263, 5)); // v_max_f32 v7, v7, v5
+    w.push(vop1(0, 0x01, 256 + 6)); // v_mov_b32 v0, v6
+    w.extend(reduction_section(false, f32::INFINITY.to_bits()));
+    w.push(vop1(8, 0x01, 258)); // v_mov_b32 v8, v2
+    w.push(vop1(0, 0x01, 256 + 7)); // v_mov_b32 v0, v7
+    w.extend(reduction_section(true, f32::NEG_INFINITY.to_bits()));
+    w.push(vop1(9, 0x01, 258)); // v_mov_b32 v9, v2
+    for (vdata, slot) in [(6, 0), (7, 1), (8, 2), (9, 3)] {
+        w.extend(store(vdata, 4 * slot));
+    }
+    w.push(S_ENDPGM);
+    w
+}
+
+/// What [`bounds`] stores, per thread, from the definitions alone.
+fn bounds_reference(c: &Compaction, threads: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for wave in 0..threads / 64 {
+        let tri: Vec<(f32, f32)> = (wave * 64..wave * 64 + 64)
+            .map(|t| {
+                let h = c.hash(t);
+                let x = [h & 0xFFFF, (h >> 8) & 0xFFFF, h >> 16].map(|n| 32768.0 - n as f32);
+                (x[0].min(x[1]).min(x[2]), x[0].max(x[1]).max(x[2]))
+            })
+            .collect();
+        let lo = tri.iter().map(|t| t.0).fold(f32::INFINITY, f32::min);
+        let hi = tri.iter().map(|t| t.1).fold(f32::NEG_INFINITY, f32::max);
+        for &(a, b) in &tri {
+            out.extend([a.to_bits(), b.to_bits(), lo.to_bits(), hi.to_bits()]);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_bounds_program_is_what_its_comments_say() {
+    let code: Vec<u8> = bounds(&Compaction::new(1)).iter().flat_map(|w| w.to_le_bytes()).collect();
+    let names: Vec<&str> =
+        gfx10::decode(&code).expect("decodes").iter().map(|i| i.name().unwrap_or("?")).collect();
+    let count = |n: &str| names.iter().filter(|&&x| x == n).count();
+    assert_eq!(
+        [count("v_cvt_f32_u32"), count("v_sub_f32"), count("v_min_f32"), count("v_max_f32")],
+        [3, 3, 2 + 4 + 3, 2 + 4 + 3]
+    );
+    assert_eq!([count("v_readlane_b32"), count("s_or_saveexec_b64"), count("v_cndmask_b32")], [8, 2, 2]);
+}
+
+#[test]
+fn wave64_box_bounds_in_halves_match_a_cpu_reference() {
+    if Host::each_hardware().is_empty() {
+        eprintln!("wave64 box bounds: no hardware adapter; SKIPPED, nothing compared");
+        return;
+    }
+    let (mut failed, mut runs, mut ran) = (Vec::new(), std::collections::BTreeMap::new(), 0);
+    for seed in 1..=8u32 {
+        let c = Compaction::new(seed);
+        for threads in [64u32, 128] {
+            let want = bounds_reference(&c, threads);
+            let (wrong, adapters) = compared_runs(&bounds(&c), threads, 0, 4, &want, &[WaveForm::Halves]);
+            for a in adapters {
+                *runs.entry(a).or_insert(0u32) += 1;
+            }
+            if !wrong.is_empty() {
+                failed.push(format!(
+                    "seed {seed}, {threads} threads:\n{}",
+                    wrong.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+                ));
+            }
+            ran += 1;
+        }
+    }
+    eprintln!("wave64 box bounds: {ran} programs; dispatches compared per adapter: {runs:?}");
+    assert!(!runs.is_empty() && runs.values().all(|&n| n == ran), "{runs:?}");
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
