@@ -1500,7 +1500,7 @@ impl Host {
             .filter(|b| !b.3)
             .map(|(s, a, n, _)| (s.clone(), *a, *n))
             .collect();
-        crate::shadow::copy_back_marks(&withheld, withholding);
+        let mut back_bytes = crate::shadow::copy_back_marks(&withheld, withholding);
         // Texture views left null that shaders read: made for what follows.
         let read = crate::shadow::take_reads();
         if !read.is_empty() {
@@ -1510,7 +1510,7 @@ impl Host {
             let (address, len) = (*address, *len);
             if *goes_back {
                 let written = shadow.copy_back(address, len);
-                COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+                back_bytes += written as u64;
             } else {
                 shadow.keep_writes(address, len);
                 crate::memory::note_withheld(len as u64);
@@ -1522,6 +1522,7 @@ impl Host {
                 work();
             }
         }
+        COPY_BACK[1].fetch_add(back_bytes, Ordering::Relaxed);
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::FaultsBack, crate::copystat::page_faults().saturating_sub(faults));

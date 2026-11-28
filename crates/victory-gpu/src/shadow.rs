@@ -36,6 +36,43 @@ fn merge_writeback(title: &mut [u8], host: &mut [u8], old: &[u8]) -> bool {
     changed != 0
 }
 
+/// Trim matching blocks from the ends, keeping one write even when the
+/// modified bytes are scattered. The final block of a partial page may be short.
+fn changed_blocks(host: &[u8], title: &[u8]) -> Option<std::ops::Range<usize>> {
+    const BLOCK: usize = 256;
+    debug_assert_eq!(host.len(), title.len());
+    let first = host.chunks(BLOCK).zip(title.chunks(BLOCK))
+        .position(|(a, b)| a != b)? * BLOCK;
+    let equal_tail: usize = host[first..].chunks(BLOCK).zip(title[first..].chunks(BLOCK))
+        .rev()
+        .take_while(|(a, b)| a == b)
+        .map(|(block, _)| block.len())
+        .sum();
+    Some(first..host.len() - equal_tail)
+}
+
+#[test]
+fn marked_writeback_covers_every_difference() {
+    for n in [0, 1, 255, 256, 257, 513, 65_536] {
+        let title = vec![0x11; n];
+        assert_eq!(changed_blocks(&title, &title), None);
+        for offset in [0, 1, 255, 256, n.saturating_sub(1)] {
+            if offset >= n {
+                continue;
+            }
+            let mut host = title.clone();
+            host[offset] = 0x22;
+            let range = changed_blocks(&host, &title).unwrap();
+            assert!(range.contains(&offset) && range.len() <= 256);
+            host[n - 1] = 0x33;
+            let range = changed_blocks(&host, &title).unwrap();
+            let mut result = title.clone();
+            result[range.clone()].copy_from_slice(&host[range]);
+            assert_eq!(result, host);
+        }
+    }
+}
+
 #[test]
 fn writeback_merge_matches_bytewise_oracle() {
     for len in [0, 1, 63, 64, 65, 193, 65_536] {
@@ -488,7 +525,7 @@ impl Shadow {
     // shortcut: a page the title wrote that was not armed (a write through
     // the heap's views no list declared) keeps the title's bytes, losing
     // the shaders' there (counted).
-    pub(crate) fn copy_back_marked(&self, page: usize) -> usize {
+    fn copy_back_marked(&self, page: usize, scratch: &mut Vec<u8>) -> usize {
         let Some(t) = &self.tracked else {
             return 0;
         };
@@ -508,28 +545,31 @@ impl Shadow {
         let n = to - from;
         // SAFETY: inside the mapping; only the submitting thread writes it.
         let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
-        let mut title = vec![0u8; n];
-        if !crate::host::read_into(from as *const u8, &mut title) {
+        if scratch.len() < n {
+            scratch.resize(n, 0);
+        }
+        let title = &mut scratch[..n];
+        if !crate::host::read_into(from as *const u8, title) {
             return 0;
         }
         let written = match &saved {
             // The title's bytes are the copy's from before: what differs is
             // the shaders'.
-            None => (*host != title[..]).then_some(host.as_ptr()),
+            None => changed_blocks(host, title).map(|range| (range.start, &host[range])),
             Some(before) => {
                 let before = &before[from - page..to - page];
-                merge_writeback(&mut title, host, before).then_some(title.as_ptr())
+                merge_writeback(title, host, before).then_some((0, &title[..]))
             }
         };
-        if let Some(bytes) = written {
+        if let Some((offset, bytes)) = written {
             let _writing = crate::watch::writing(from, n);
-            crate::host::write_mapped(from as *mut u8, bytes, n);
+            crate::host::write_mapped((from + offset) as *mut u8, bytes.as_ptr(), bytes.len());
         }
         // Equal to title memory now: taken, unless it holds the page in part.
         if from == page && to == page + PAGE {
             t.taken(&[page / PAGE]);
         }
-        written.map_or(0, |_| n)
+        written.map_or(0, |(_, bytes)| bytes.len())
     }
 
     /// Whether the title wrote none of the copy's memory since the copy took
@@ -897,7 +937,7 @@ pub(crate) fn forget_read(slot: u32) {
 // shortcut: marks do not tell lists apart: a page that a withheld list and
 // another both wrote through views goes back unless the withheld list
 // declared it.
-pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) {
+pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_withheld: bool) -> u64 {
     let (mut marked, mut held) = (Vec::new(), Vec::new());
     for memory in [false, true] {
         let Some(b) = bitmap(memory) else {
@@ -940,12 +980,14 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         }
     }
     if marked.is_empty() {
-        return;
+        return 0;
     }
     let pages: Vec<(Arc<Shadow>, usize)> = {
         let m = marks();
         marked.iter().filter_map(|&n| page_of(&m, n)).collect()
     };
+    let mut scratch = Vec::new();
+    let mut total = 0;
     for (copy, page) in pages {
         if withheld
             .iter()
@@ -953,15 +995,15 @@ pub(crate) fn copy_back_marks(withheld: &[(Arc<Shadow>, usize, usize)], memory_w
         {
             continue;
         }
-        let written = copy.copy_back_marked(page);
+        let written = copy.copy_back_marked(page, &mut scratch);
+        total += written as u64;
         #[cfg(feature = "diagnostics")]
         {
             crate::copystat::add(crate::copystat::C::MarkedPages, 1);
             crate::copystat::add(crate::copystat::C::MarkedBytes, written as u64);
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = written;
     }
+    total
 }
 
 struct Entry {
@@ -1476,6 +1518,36 @@ pub(crate) mod tests {
         unregister(p, p as u64);
     }
 
+    #[test]
+    fn marked_writeback_reuses_storage_and_trims_unchanged_bytes() {
+        if host().is_none() {
+            eprintln!("Skipping marked writeback readback: no D3D12 device");
+            return;
+        }
+        let p = crate::watch::tests::pool(2);
+        let len = PAGE + 313;
+        register(p, p as u64, len as u64);
+        let copy = find(p as u64, len as u64).expect("registered marked-writeback fixture buffer");
+        copy.update(p, len);
+        copy.write_host((p + 512) as u64, &[0x55]);
+        copy.write_host((p + PAGE + 312) as u64, &[0xaa]);
+        let mut scratch = Vec::new();
+        assert_eq!(copy.copy_back_marked(p, &mut scratch), 256);
+        let storage = scratch.as_ptr();
+        assert_eq!(copy.copy_back_marked(p + PAGE, &mut scratch), 57);
+        assert_eq!(scratch.as_ptr(), storage);
+        assert_eq!(copy.copy_back_marked(p, &mut scratch), 0);
+        // SAFETY: the fixture owns both pages, including the byte after the shadow.
+        let result = unsafe { std::slice::from_raw_parts(p as *const u8, len + 1) };
+        let mut expected = vec![0; len + 1];
+        expected[512] = 0x55;
+        expected[PAGE + 312] = 0xaa;
+        assert_eq!(result, expected);
+        unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
+
     /// Pages shaders marked (`copy_back_marks`, `victory_shader::emit`
     /// "Write marks") go back by the bytes the GPU changed. The title writes
     /// a marked page after the copy took it (the guard saves its bytes from
@@ -1513,7 +1585,7 @@ pub(crate) mod tests {
             // SAFETY: a dword of the mapped bitmap.
             unsafe { *bits.add(n / 32) |= 1 << (n % 32) };
         }
-        copy_back_marks(&[], false);
+        assert_eq!(copy_back_marks(&[], false), (256 + PAGE) as u64);
         // SAFETY: bytes of our pool.
         let read = |at: usize| unsafe { title(at).read_volatile() };
         assert_eq!(read(10), 0xaa, "the shader's byte, page 0");
@@ -1629,8 +1701,9 @@ pub(crate) mod tests {
         copy.write_host((p + PAGE + 10) as u64, &[0xbb]);
         write(20, 0x66);
         write(PAGE + 20, 0x77);
-        copy.copy_back_marked(p);
-        copy.copy_back_marked(p + PAGE);
+        let mut scratch = Vec::new();
+        copy.copy_back_marked(p, &mut scratch);
+        copy.copy_back_marked(p + PAGE, &mut scratch);
         // SAFETY: bytes of our pool.
         let read = |at: usize| unsafe { ((p + at) as *const u8).read_volatile() };
         assert_eq!(
