@@ -944,3 +944,269 @@ fn straddling_writes_across_256mib_and_4gib_boundaries_mark_exact_pages() {
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }
+
+/// A buffer descriptor the program uses as a resource and whose address it
+/// also computes with: the address comes from the host's view addresses
+/// (`lower`, `descriptor_data`; after DoubleGhosty/cool_fox 42b95b9). The
+/// load through the same descriptor still reads the view's data.
+#[test]
+fn a_used_buffer_descriptor_s_address_reads_the_view_address() {
+    const ADDRESS: u64 = 0x0d_6013_e000;
+    let mut w = vec![s_mov_b32(5, 0x80)]; // s[4:5]: the table at s4
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV
+    w.extend(s_load(2, 12, 4, 0x20)); // s[12:15]: the data buffer's descriptor
+    w.push(S_WAITCNT_ALL);
+    w.push(v_mov_b32(1, ZERO));
+    // buffer_load_dword v2, off, s[12:15], 0 offset:4
+    w.extend([0x38 << 26 | 0x0C << 18 | 4, 0x80 << 24 | (12 >> 2) << 16 | 2 << 8]);
+    // s_add_u32 s16, s12, 64: the descriptor's address dword computed with.
+    w.push(0x8000_0000 | 16 << 16 | u32::from(SIXTY_FOUR) << 8 | 12);
+    w.push(S_WAITCNT_ALL);
+    w.push(v_mov_b32(3, 16));
+    w.extend(buffer_store_dword(2, 8, 0));
+    w.extend(buffer_store_dword(3, 8, 4));
+    w.push(S_ENDPGM);
+    let used = |kind, offset| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: offset,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![used(ResourceType::Uav, 0), used(ResourceType::Srv, 8)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let l = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        host_wave32: false,
+        view_remap: false,
+        view_marks: false,
+    })
+    .expect("a used descriptor's address computed with translates");
+    assert!(l.view_addresses, "the address comes from the view addresses");
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        samplers: l.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        memory: l.memory,
+        memory_writes: l.memory_writes,
+        view_addresses: l.view_addresses,
+        heap: l.heap,
+        heap_writes: l.heap_writes,
+        view_marks: l.view_marks,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let data = [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+    // Heap index 1's entry, as the host writes it: the address, its high
+    // bits with STRIDE above, the record count and format.
+    let mut view_addresses = vec![0u32; 4 * 2];
+    view_addresses[4..8].copy_from_slice(&[ADDRESS as u32, (ADDRESS >> 32) as u32 | 4 << 16, 16, 0]);
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud)), (1, Root::View { srv: true, data: view_addresses.clone() })],
+                    views: &[View::RawUav(2), View::Buffer { data: &data, stride: super::host::Stride::Raw }],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(out[0], [data[1], ADDRESS as u32 + 64], "{label}: the load and the computed address");
+        eprintln!("{label}: buffer_load {:#x}, descriptor address + 64 = {:#x}", out[0][0], out[0][1]);
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// Two buffer descriptors, both used as resources; a branch on a root
+/// constant leaves dword `word` of one or the other in s20 (a join), which
+/// the program compares with zero (`s_cmp_eq_u32`, `s_cselect_b32`) and
+/// stores. The address dwords come from the host's view addresses, so the
+/// joined value is the chosen view's; a dword the host has no value for
+/// (the format) stays refused: the compare reads it as a number.
+fn joined_descriptor_word(word: u8) -> Result<HostShader, crate::ShaderError> {
+    let mut w = vec![s_mov_b32(5, 0x80)];
+    w.extend(s_load(2, 8, 4, 0)); // s[8:11]: the result UAV
+    w.extend(s_load(2, 12, 4, 0x20)); // s[12:15]: view A
+    w.extend(s_load(2, 16, 4, 0x40)); // s[16:19]: view B
+    w.push(S_WAITCNT_ALL);
+    w.push(v_mov_b32(1, ZERO));
+    for (vdata, rsrc) in [(2u32, 12u32), (3, 16)] {
+        // buffer_load_dword vdata, off, s[rsrc:rsrc+3], 0 offset:4
+        w.extend([0x38 << 26 | 0x0C << 18 | 4, 0x80 << 24 | (rsrc >> 2) << 16 | vdata << 8]);
+    }
+    w.push(s_mov_b32(20, 12 + word)); // s20 = A's dword
+    w.push(0xBF06_0000 | u32::from(ZERO) << 8); // s_cmp_eq_u32 s0, 0
+    w.push(0xBF85_0001); // s_cbranch_scc1 +1
+    w.push(s_mov_b32(20, 16 + word)); // s20 = B's dword
+    w.push(0xBF06_0000 | u32::from(ZERO) << 8 | 20); // s_cmp_eq_u32 s20, 0
+    w.push(0x8000_0000 | 10 << 23 | 21 << 16 | 130 << 8 | 129); // s_cselect_b32 s21, 1, 2
+    w.push(S_WAITCNT_ALL);
+    w.push(v_mov_b32(4, 20));
+    w.push(v_mov_b32(5, 21));
+    for (k, v) in [2u16, 3, 4, 5].into_iter().enumerate() {
+        w.extend(buffer_store_dword(v as u8, 8, 4 * k as u16));
+    }
+    w.push(S_ENDPGM);
+    let used = |kind, offset| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: offset,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 6,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![used(ResourceType::Uav, 0), used(ResourceType::Srv, 8), used(ResourceType::Srv, 16)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [1, 1, 1] }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let l = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        host_wave32: false,
+        view_remap: false,
+        view_marks: false,
+    })?;
+    Ok(HostShader {
+        stage: HwStage::Cs,
+        dxil: l.dxil,
+        user_data: l.user_data,
+        samplers: l.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: l.root_cbvs,
+        root_srvs: l.root_srvs,
+        root_uavs: l.root_uavs,
+        memory: l.memory,
+        memory_writes: l.memory_writes,
+        view_addresses: l.view_addresses,
+        heap: l.heap,
+        heap_writes: l.heap_writes,
+        view_marks: l.view_marks,
+    })
+}
+
+#[test]
+fn a_joined_descriptor_format_compared_as_a_number_is_refused() {
+    let refused = joined_descriptor_word(3);
+    assert!(
+        matches!(&refused, Err(crate::ShaderError::Unsupported { what: "a descriptor's address or format read as data", .. })),
+        "{:?}",
+        refused.err()
+    );
+}
+
+#[test]
+fn joined_descriptor_addresses_compare_and_store_the_chosen_view_s() {
+    const A: u64 = 0x0d_6013_e000;
+    const B: u64 = 0x0e_7700_4100;
+    let shader = joined_descriptor_word(0).expect("joined addresses translate");
+    assert!(shader.view_addresses);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (da, db) = ([0xA0u32, 0xA1, 0xA2, 0xA3], [0xB0u32, 0xB1, 0xB2, 0xB3]);
+    let mut view_addresses = vec![0u32; 4 * 3];
+    view_addresses[4..8].copy_from_slice(&[A as u32, (A >> 32) as u32 | 4 << 16, 16, 0]);
+    view_addresses[8..12].copy_from_slice(&[B as u32, (B >> 32) as u32 | 4 << 16, 16, 0]);
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        for choose_b in [0u32, 1] {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if u.root == RootType::Constants && u.dword == 0 {
+                    ud[u.index as usize] = choose_b;
+                }
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud)), (1, Root::View { srv: true, data: view_addresses.clone() })],
+                        views: &[
+                            View::RawUav(4),
+                            View::Buffer { data: &da, stride: super::host::Stride::Raw },
+                            View::Buffer { data: &db, stride: super::host::Stride::Raw },
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            let chosen = if choose_b == 0 { A } else { B } as u32;
+            assert_eq!(out[0], [da[1], db[1], chosen, 2], "{label}: branch {choose_b}");
+            eprintln!("{label}: branch {choose_b}: loads {:#x} {:#x}, joined address {:#x}, compare-select {}", out[0][0], out[0][1], out[0][2], out[0][3]);
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}

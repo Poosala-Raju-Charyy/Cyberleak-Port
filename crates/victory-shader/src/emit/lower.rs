@@ -318,6 +318,11 @@ struct Lower<'a> {
     sync_halves_lds: bool,
     /// [`Lower::relabelled_flat`], once made.
     relabelled: Option<V>,
+    /// Descriptor dwords the host has no value for (an address, a
+    /// format): where one meets a join that only passes it on to a
+    /// descriptor use, it is dead on that path ([`Self::fill_data_phis`]).
+    /// (After DoubleGhosty/cool_fox 42b95b9, `stale`.)
+    stale: HashSet<Value>,
     /// In halves: VGPR values the same in every lane of the console wave
     /// ([`halves::lane_uniform`]), whose first lane either half reads.
     alike: &'a std::cell::OnceCell<HashSet<Value>>,
@@ -896,6 +901,7 @@ impl<'a> Lower<'a> {
             halves_refused,
             sync_halves_lds,
             relabelled: None,
+            stale: HashSet::new(),
             alike,
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
                 if db_shader_control & 1 << 16 != 0),
@@ -4689,7 +4695,26 @@ impl<'a> Lower<'a> {
                     }
                     None => size,
                 };
-                vec![(2, records)]
+                let mut words = vec![(2, records)];
+                // The address (dwords 0-1) has no host view field, but the
+                // host keeps it in its view-address table, as the console's
+                // descriptor holds it: where the code reads it as a number
+                // (to walk the memory behind a buffer, compare or store
+                // it), it comes from there.
+                // The format dword stays unknown (the table's is not the
+                // console's whole dword). (After DoubleGhosty/cool_fox
+                // 42b95b9, `view_address`.)
+                for rel in [0u32, 1] {
+                    let k = u32::from(first) + rel;
+                    let wanted = k < count
+                        && inst
+                            .write(Reg::S(code + k as u8))
+                            .is_some_and(|v| !self.descriptor_only(v, 8));
+                    if wanted && let Some(x) = self.view_table_word(site, k as u8, rel) {
+                        words.push((rel, x));
+                    }
+                }
+                words
             }
         };
         for k in 0..count {
@@ -4699,6 +4724,7 @@ impl<'a> Lower<'a> {
                 None => {
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
                         self.vals.insert(v, Val::Missing(OTHER));
+                        self.stale.insert(v);
                     }
                 }
             }
@@ -5095,37 +5121,12 @@ impl<'a> Lower<'a> {
             "a descriptor's dword 7 read as data",
         ];
         let a = *self.scalar.get(&site).ok_or("a descriptor read only as data")?;
-        let root = self.x.native.layout.get(a.param).map(|p| p.root);
-        // Through the view-remap table a title slot's entry is its host
-        // slot's (`Options::view_remap`), any of the heap's.
-        let remap = self.x.view_remap && root == Some(RootType::ResourceHeap);
-        let limit = match root {
-            Some(RootType::ResourceHeap) if remap => super::heap_views(),
-            Some(RootType::ResourceHeap) => super::title_views(),
-            Some(RootType::Table) => super::heap_views(),
-            _ => return Err(OTHER),
-        };
         // The compiler loads image descriptors whole, buffer ones as four
         // dwords; the host's table holds the first four of both.
-        let views = self.s.view_addresses_handle();
         for k in 0..count {
             let word = (a.offset / 4 + k) % 8;
             let val = if word < 4 {
-                let index = self.heap_index(site, k as u8, false)?;
-                let index = if remap { self.remapped(index) } else { index };
-                let c = self.cur;
-                // A root SRV carries no length. Use a valid slot for the
-                // memory access and return zero outside this index space.
-                let bound = self.s.m.i32(limit);
-                let in_range = self.s.m.cmp(c, pred::IULT, index, bound);
-                let zero = self.s.m.i32(0);
-                let safe_index = self.s.m.select(c, in_range, index, zero);
-                let four = self.s.m.i32(4);
-                let at = self.s.m.bin(c, Bin::Shl, safe_index, four);
-                let w = self.s.m.i32(4 * word);
-                let at = self.s.m.bin(c, Bin::Add, at, w);
-                let value = self.raw_dword(views, at);
-                Val::I32(self.s.m.select(c, in_range, value, zero))
+                Val::I32(self.view_table_word(site, k as u8, word).ok_or(OTHER)?)
             } else {
                 Val::Missing(WORDS.get(word as usize).copied().unwrap_or(OTHER))
             };
@@ -5134,6 +5135,94 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `v` is a descriptor dword the host has no value for
+    /// ([`Self::stale`]) or a copy of one, through up to `depth` moves.
+    fn stale_copy(&self, v: Value, depth: u32) -> bool {
+        if self.stale.contains(&v) {
+            return true;
+        }
+        let Some(i) = self.def_inst(v) else { return false };
+        depth > 0
+            && matches!(i.name(), "s_mov_b32" | "v_mov_b32" | "v_readfirstlane_b32")
+            && {
+                // The moved value (a move also reads EXEC).
+                let mut data = i.reads.iter().filter(|r| matches!(r.0, Reg::S(_) | Reg::V(_)));
+                matches!((data.next(), data.next()), (Some(r), None) if self.stale_copy(r.1, depth - 1))
+            }
+    }
+
+    /// Whether everything that reads `v` takes it as a descriptor: the
+    /// resource or sampler of an image or buffer access, or the base of an
+    /// `s_buffer_load`, directly or through moves and joins (up to `depth`
+    /// steps). Any other reader (a compare, an ALU operation, a store, a
+    /// relative move) reads it as a number.
+    fn descriptor_only(&self, v: Value, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let in_range = |op: &Operand, r: Reg| match (*op, r) {
+            (Operand::Scalar { code, dwords }, Reg::S(s)) => (code..code + dwords as u8).contains(&s),
+            _ => false,
+        };
+        let insts = self.x.p.blocks.iter().flat_map(|b| &b.insts);
+        let insts_ok = insts.filter(|i| i.reads.iter().any(|r| r.1 == v)).all(|i| {
+            let regs = i.reads.iter().filter(|r| r.1 == v).map(|r| r.0);
+            match (&i.fields, i.name()) {
+                (Fields::Image { rsrc, sampler, .. }, _) => {
+                    regs.into_iter().all(|r| in_range(rsrc, r) || sampler.as_ref().is_some_and(|s| in_range(s, r)))
+                }
+                (Fields::Buffer { rsrc, .. }, _) => regs.into_iter().all(|r| in_range(rsrc, r)),
+                (Fields::Smem { base, .. }, name) if name.starts_with("s_buffer_") => {
+                    regs.into_iter().all(|r| in_range(base, r))
+                }
+                (_, "s_mov_b32" | "v_mov_b32" | "v_readfirstlane_b32") => {
+                    i.writes.iter().all(|w| self.descriptor_only(w.1, depth - 1))
+                }
+                _ => false,
+            }
+        });
+        insts_ok
+            && self.x.p.blocks.iter().flat_map(|b| &b.phis).filter(|phi| phi.args.contains(&v)).all(|phi| {
+                phi.reg != Reg::Scc && self.descriptor_only(phi.value, depth - 1)
+            })
+    }
+
+    /// Dword `word` (0-3) of the host's view-address entry for the
+    /// descriptor that dword `k` of the scalar load at `site` reads from a
+    /// table or the resource heap (`t1` in [`super::shader::MEMORY_SPACE`],
+    /// four dwords per heap slot: the console buffer descriptor's address,
+    /// address high bits and stride, record count, format). None for a
+    /// descriptor elsewhere, whose slot the host cannot tell.
+    fn view_table_word(&mut self, site: Site, k: u8, word: u32) -> Option<V> {
+        let a = *self.scalar.get(&site)?;
+        let root = self.x.native.layout.get(a.param).map(|p| p.root);
+        // Through the view-remap table a title slot's entry is its host
+        // slot's (`Options::view_remap`), any of the heap's.
+        let remap = self.x.view_remap && root == Some(RootType::ResourceHeap);
+        let limit = match root {
+            Some(RootType::ResourceHeap) if remap => super::heap_views(),
+            Some(RootType::ResourceHeap) => super::title_views(),
+            Some(RootType::Table) => super::heap_views(),
+            _ => return None,
+        };
+        let index = self.heap_index(site, k, false).ok()?;
+        let views = self.s.view_addresses_handle();
+        let index = if remap { self.remapped(index) } else { index };
+        let c = self.cur;
+        // A root SRV carries no length. Use a valid slot for the memory
+        // access and return zero outside this index space.
+        let bound = self.s.m.i32(limit);
+        let in_range = self.s.m.cmp(c, pred::IULT, index, bound);
+        let zero = self.s.m.i32(0);
+        let safe_index = self.s.m.select(c, in_range, index, zero);
+        let four = self.s.m.i32(4);
+        let at = self.s.m.bin(c, Bin::Shl, safe_index, four);
+        let w = self.s.m.i32(4 * word);
+        let at = self.s.m.bin(c, Bin::Add, at, w);
+        let value = self.raw_dword(views, at);
+        Some(self.s.m.select(c, in_range, value, zero))
     }
 
     /// `s_load_dword*` from the program's constant table.
@@ -11451,6 +11540,14 @@ impl<'a> Lower<'a> {
                     }
                     (Some(Val::Bit(_)), false) if read => {
                         return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                    }
+                    // A descriptor dword the host has no value for, joined
+                    // only to reach a descriptor use (its resource comes from
+                    // the load, not this value): no number is read from it.
+                    (Some(Val::Missing(_)), false)
+                        if read && self.stale_copy(arg, 4) && self.descriptor_only(phi.value, 8) =>
+                    {
+                        self.s.m.i32(0)
                     }
                     (Some(Val::Missing(why)), _) if read => {
                         return Err(Stop::Retry(phi.value, why));
