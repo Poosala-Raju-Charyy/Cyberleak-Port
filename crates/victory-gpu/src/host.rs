@@ -2557,9 +2557,15 @@ impl Batch {
         match self.pending.get(&key) {
             Some(&i) => {
                 let (_, from, to) = &mut self.refreshes[i];
+                if (*from <= address && end <= *to) || shadow.partial_range_clean(address, end) {
+                    return;
+                }
                 (*from, *to) = ((*from).min(address), (*to).max(end));
             }
             None => {
+                if shadow.partial_range_clean(address, end) {
+                    return;
+                }
                 self.pending.insert(key, self.refreshes.len());
                 self.refreshes.push((shadow.clone(), address, end));
             }
@@ -4235,6 +4241,40 @@ fn pump() {
 #[cfg(test)]
 mod batch {   // `mod tests` is already taken at the top of this file
     use super::Batch;
+
+    #[test]
+    fn a_clean_subrange_does_not_pull_dirty_gap_pages_into_a_refresh() {
+        use crate::watch::PAGE;
+        let p = crate::watch::tests::pool(4);
+        let len = 4 * PAGE;
+        crate::shadow::register(p, p as u64, len as u64);
+        let Some(copy) = crate::shadow::find(p as u64, len as u64) else {
+            crate::shadow::unregister(p, p as u64);
+            crate::watch::tests::free(p);
+            eprintln!("skipped clean subrange test: no D3D12 host");
+            return;
+        };
+        assert_eq!(copy.update(p, len), len);
+        // SAFETY: both bytes belong to the test pool.
+        unsafe {
+            (p as *mut u8).write_volatile(5);
+            ((p + 2 * PAGE) as *mut u8).write_volatile(7);
+        }
+        let mut batch = Batch::default();
+        batch.add(&copy, p + PAGE, PAGE);
+        assert!(batch.refreshes.is_empty());
+        batch.add(&copy, p, PAGE);
+        batch.add(&copy, p + 3 * PAGE, PAGE);
+        assert_eq!(batch.flush(), PAGE);
+        assert_eq!(copy.read_host(p as u64, 1), vec![5]);
+        // A later request crossing a page boundary still gets the dirty byte.
+        batch.add(&copy, p + 2 * PAGE - 1, 2);
+        assert_eq!(batch.flush(), 1);
+        assert_eq!(copy.read_host((p + 2 * PAGE) as u64, 1), vec![7]);
+        crate::shadow::unregister(p, p as u64);
+        drop(copy);
+        crate::watch::tests::free(p);
+    }
 
     /// A host copy of tracked title memory: a submission whose lists all ask
     /// for it whole copies the one page the title wrote, once, and again

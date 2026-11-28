@@ -576,6 +576,17 @@ impl Tracked {
         clean_bit(self.changed.2)
     }
 
+    /// A partial request can be clean while another page in the same buffer
+    /// is dirty. Mixed mappings keep their usual refresh and untracked-copy path.
+    pub(crate) fn partial_range_clean(&self, from: usize, to: usize) -> bool {
+        if !self.untracked.is_empty() || (from <= self.start && self.end <= to) {
+            return false;
+        }
+        let (from, to) = (from.max(self.start), to.min(self.end));
+        from >= to || self.changed.0.lock().unwrap_or_else(|e| e.into_inner())
+            .range(from / PAGE..to.div_ceil(PAGE)).next().is_none()
+    }
+
     /// The tracker's bit for [`clean_bit`], for callers that ask about
     /// many trackers at once without touching each (none: never clean).
     pub(crate) fn bit(&self) -> Option<u32> {

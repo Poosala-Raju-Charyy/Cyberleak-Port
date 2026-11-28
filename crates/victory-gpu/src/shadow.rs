@@ -538,6 +538,16 @@ impl Shadow {
         self.tracked.as_ref().is_some_and(crate::watch::Tracked::clean)
     }
 
+    pub(crate) fn partial_range_clean(&self, from: usize, to: usize) -> bool {
+        let clean = self.tracked.as_ref().is_some_and(|t| t.partial_range_clean(from, to));
+        #[cfg(feature = "diagnostics")]
+        if clean {
+            crate::copystat::add(crate::copystat::C::Skipped, 1);
+            crate::copystat::add(crate::copystat::C::SkippedBytes, (to - from) as u64);
+        }
+        clean
+    }
+
     /// Its tracker's bit: `crate::watch::clean_bit` of it is
     /// [`Shadow::clean`] (none for memory that is not tracked: never clean).
     pub(crate) fn dirty_bit(&self) -> Option<u32> {
@@ -1392,6 +1402,7 @@ pub(crate) mod tests {
             return; // no host GPU here
         };
         let word = (plain + 64) as *mut u32;
+        assert!(!copy.partial_range_clean(plain, plain + 4), "untracked bytes always need a refresh");
         let protection = |p: usize| {
             // SAFETY: plain data filled in by the query.
             let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
