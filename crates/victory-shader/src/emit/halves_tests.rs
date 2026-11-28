@@ -1032,6 +1032,22 @@ fn compared(
     want: &[u32],
     requested: &[WaveForm],
 ) -> Vec<String> {
+    compared_runs(words, threads, lds_bytes, per_lane, want, requested).0
+}
+
+/// [`compared`], with the adapter and form of every dispatch that ran and
+/// was compared: an empty list means nothing was checked.
+fn compared_runs(
+    words: &[u32],
+    threads: u32,
+    lds_bytes: u32,
+    per_lane: usize,
+    want: &[u32],
+    requested: &[WaveForm],
+) -> (Vec<String>, Vec<String>) {
+    assert!((1..=8).contains(&per_lane), "eight dwords per thread are stored");
+    assert_eq!(want.len(), threads as usize * per_lane, "the reference covers every thread");
+    let mut ran = Vec::new();
     let n = native(words, true, threads, lds_bytes);
     let warp = std::env::var("VICTORY_WARP").as_deref() == Ok("1");
     let mut validator = warp.then(|| {
@@ -1104,6 +1120,8 @@ fn compared(
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            assert_eq!(out[0].len(), threads as usize * 8, "{label}: the readback covers every thread");
+            ran.push(label.clone());
             let wrong: Vec<String> = out[0]
                 .chunks(8)
                 .zip(want.chunks(per_lane))
@@ -1123,7 +1141,7 @@ fn compared(
             failed.extend(wrong);
         }
     }
-    failed
+    (failed, ran)
 }
 
 /// A DPP row mask names the console's rows 0-3: with `row_mask:0xc` only
@@ -3117,4 +3135,276 @@ fn masked_reductions_and_wave_scalar_joins_translate_in_halves() {
             check(&lane_read_loop(joined), threads);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave64 stream compaction against an independent CPU reference.
+//
+// Each console thread hashes its id with seeded constants, keeps a lane
+// predicate from the hash's top byte, and computes what a compaction pass
+// needs: the predicate's lane mask read as data (`vcc` as two dwords), the
+// wave total (`s_bcnt1_i32_b64`), each lane's prefix count of set lanes
+// below it (`v_mbcnt_lo/hi` of the mask), a gather from a lane chosen by
+// arithmetic (`ds_bpermute_b32`: in a GFX10 wave64 it reads within the
+// caller's 32-lane half, from bits 2-6 of the address, as Mesa's ACO
+// compiler works around with `bpermute_shared_vgpr`), a
+// broadcast from a fixed upper-half lane (`v_readlane_b32`) and the hash of
+// the first lane whose predicate holds (`v_readfirstlane_b32` under the mask
+// as EXEC). `Compaction::reference` computes every stored dword from the
+// GFX10 definitions of these instructions alone: it shares no code with the
+// translator.
+
+/// The seeded constants of one compaction program.
+struct Compaction {
+    k1: u32,
+    k2: u32,
+    /// Lanes whose hash's top byte is below this keep the predicate.
+    threshold: u32,
+    /// Added to `tid * 7` to pick the lane a thread gathers from.
+    gather: u32,
+    /// The upper-half lane `v_readlane_b32` reads (32-63).
+    lane: u32,
+}
+
+impl Compaction {
+    fn new(seed: u32) -> Self {
+        let mix = |x: u32| {
+            let x = x.wrapping_mul(0x9E37_79B9) ^ 0x7F4A_7C15;
+            (x ^ (x >> 15)).wrapping_mul(0x2C1B_3C6D)
+        };
+        Compaction {
+            k1: mix(seed) | 1,
+            k2: mix(seed ^ 0xA5A5) | 1,
+            threshold: 40 + mix(seed ^ 0x77) % 176,
+            gather: mix(seed ^ 0x1234) % 64,
+            lane: 32 + mix(seed ^ 0x55) % 32,
+        }
+    }
+
+    fn hash(&self, tid: u32) -> u32 {
+        let a = tid.wrapping_mul(self.k1);
+        (a ^ (a >> 13)).wrapping_mul(self.k2)
+    }
+
+    /// The program (see the section comment); eight dwords per thread.
+    fn program(&self) -> Vec<u32> {
+        let vopc = |op: u32, src0: u32, vsrc1: u32| 0x7C00_0000 | op << 17 | vsrc1 << 9 | src0;
+        let mut w = PROLOGUE.to_vec();
+        w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+        for (s, k) in [(8, self.k1), (9, self.k2), (10, self.threshold), (11, self.gather)] {
+            w.extend([sop1(s, 0x03, 255), k]); // s_mov_b32 s, literal
+        }
+        w.extend(vop3(1, 0x169, 256, 8, 0)); // v_mul_lo_u32 v1, v0, s8
+        w.push(vop2(2, 0x16, 128 + 13, 1)); // v_lshrrev_b32 v2, 13, v1
+        w.push(vop2(1, 0x1D, 257, 2)); // v_xor_b32 v1, v1, v2
+        w.extend(vop3(1, 0x169, 257, 9, 0)); // v_mul_lo_u32 v1, v1, s9
+        w.push(vop2(2, 0x16, 128 + 24, 1)); // v_lshrrev_b32 v2, 24, v1
+        w.push(vopc(0xC4, 10, 2)); // v_cmp_gt_u32 vcc, s10, v2
+        w.push(sop1(12, 0x10, 106)); // s_bcnt1_i32_b64 s12, vcc
+        w.extend(vop3(3, 0x365, 106, 128, 0)); // v_mbcnt_lo_u32_b32 v3, vcc_lo, 0
+        w.extend(vop3(3, 0x366, 107, 259, 0)); // v_mbcnt_hi_u32_b32 v3, vcc_hi, v3
+        w.push(vop2(4, 0x0B, 135, 0)); // v_mul_u32_u24 v4, 7, v0
+        w.push(vop2(4, 0x25, 11, 4)); // v_add_nc_u32 v4, s11, v4
+        w.push(vop2(4, 0x1B, 128 + 63, 4)); // v_and_b32 v4, 63, v4
+        w.push(vop2(4, 0x1A, 130, 4)); // v_lshlrev_b32 v4, 2, v4
+        w.extend([0xDACC_0000, 5 << 24 | 1 << 8 | 4]); // ds_bpermute_b32 v5, v4, v1
+        w.extend(vop3(13, 0x360, 257, 128 + self.lane as u16, 0)); // v_readlane_b32 s13, v1, lane
+        w.push(sop1(20, 0x24, 106)); // s_and_saveexec_b64 s[20:21], vcc
+        w.push(vop1(22, 0x02, 257)); // v_readfirstlane_b32 s22, v1
+        w.push(sop1(126, 0x04, 20)); // s_mov_b64 exec, s[20:21]
+        for (v, s) in [(6, 12), (7, 13), (8, 22), (9, 106), (10, 107)] {
+            w.push(vop1(v, 0x01, s)); // v_mov_b32 v, s
+        }
+        w.push(S_WAITCNT_LGKM);
+        for (vdata, slot) in [(1, 0), (3, 1), (6, 2), (5, 3), (7, 4), (8, 5), (9, 6), (10, 7)] {
+            w.extend(store(vdata, 4 * slot));
+        }
+        w.push(S_ENDPGM);
+        w
+    }
+
+    /// Per thread, the eight dwords the console stores, from the
+    /// instructions' definitions (independent of the translator), and
+    /// whether every console wave has a lane whose predicate holds (the
+    /// first-lane read is undefined otherwise).
+    fn reference(&self, threads: u32) -> (Vec<u32>, bool) {
+        let mut out = Vec::with_capacity(threads as usize * 8);
+        let mut every_wave_has_one = true;
+        for wave in 0..threads.div_ceil(64) {
+            let tids: Vec<u32> = (wave * 64..(wave * 64 + 64).min(threads)).collect();
+            let hash: Vec<u32> = tids.iter().map(|&t| self.hash(t)).collect();
+            let mask: u64 = hash
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| **h >> 24 < self.threshold)
+                .fold(0, |m, (lane, _)| m | 1 << lane);
+            every_wave_has_one &= mask != 0;
+            let first = if mask != 0 { hash[mask.trailing_zeros() as usize] } else { 0 };
+            let broadcast = hash.get(self.lane as usize).copied().unwrap_or(0);
+            for (lane, &t) in tids.iter().enumerate() {
+                // The address names lane 0-63; the caller's half is kept.
+                let index = t.wrapping_mul(7).wrapping_add(self.gather) & 63;
+                let from = (lane & 32) | (index & 31) as usize;
+                out.extend([
+                    hash[lane],
+                    (mask & ((1u64 << lane) - 1)).count_ones(),
+                    mask.count_ones(),
+                    hash.get(from).copied().unwrap_or(0),
+                    broadcast,
+                    first,
+                    mask as u32,
+                    (mask >> 32) as u32,
+                ]);
+            }
+        }
+        (out, every_wave_has_one)
+    }
+}
+
+/// The compaction program decodes to the instructions its comments name.
+#[test]
+fn the_compaction_program_is_what_its_comments_say() {
+    let words = Compaction::new(1).program();
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let names: Vec<&str> = gfx10::decode(&code)
+        .expect("decodes")
+        .iter()
+        .map(|i| i.name().unwrap_or("?"))
+        .skip(4)
+        .take(26)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "v_lshlrev_b32", "s_mov_b32", "s_mov_b32", "s_mov_b32", "s_mov_b32",
+            "v_mul_lo_u32", "v_lshrrev_b32", "v_xor_b32", "v_mul_lo_u32", "v_lshrrev_b32",
+            "v_cmp_gt_u32", "s_bcnt1_i32_b64", "v_mbcnt_lo_u32_b32", "v_mbcnt_hi_u32_b32",
+            "v_mul_u32_u24", "v_add_nc_u32", "v_and_b32", "v_lshlrev_b32", "ds_bpermute_b32",
+            "v_readlane_b32", "s_and_saveexec_b64", "v_readfirstlane_b32", "s_mov_b64",
+            "v_mov_b32", "v_mov_b32", "v_mov_b32",
+        ]
+    );
+}
+
+/// The compaction programs translated in halves store, on every hardware
+/// adapter of 32-lane waves, exactly what `Compaction::reference` computes,
+/// for one and two console waves per group and several seeds.
+#[test]
+fn wave64_compaction_in_halves_matches_an_independent_cpu_reference() {
+    if Host::each_hardware().is_empty() {
+        eprintln!("wave64 compaction: no hardware adapter; SKIPPED, nothing compared");
+        return;
+    }
+    let mut failed = Vec::new();
+    let mut runs = std::collections::BTreeMap::new();
+    let mut ran = 0;
+    for seed in 1..=8u32 {
+        let c = Compaction::new(seed);
+        for threads in [64u32, 128] {
+            let (want, defined) = c.reference(threads);
+            if !defined {
+                continue;
+            }
+            let (wrong, adapters) = compared_runs(&c.program(), threads, 0, 8, &want, &[WaveForm::Halves]);
+            for a in adapters {
+                *runs.entry(a).or_insert(0u32) += 1;
+            }
+            if !wrong.is_empty() {
+                failed.push(format!(
+                    "seed {seed}, {threads} threads (k1 {:#x} k2 {:#x} threshold {} gather {} lane {}):\n{}",
+                    c.k1,
+                    c.k2,
+                    c.threshold,
+                    c.gather,
+                    c.lane,
+                    wrong.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+                ));
+            }
+            ran += 1;
+        }
+    }
+    eprintln!("wave64 compaction: {ran} programs; dispatches compared per adapter: {runs:?}");
+    assert!(ran >= 12, "too few seeds with a predicate lane in every wave");
+    assert!(runs.values().all(|&n| n == ran), "every adapter ran every program: {runs:?}");
+    assert!(!runs.is_empty(), "no dispatch was compared");
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+/// A wave64 prefix sum and an LDS exchange between the 32-lane halves, of
+/// seeded per-thread hashes, against a CPU reference: per thread its hash,
+/// the exclusive prefix sum of the hashes of the lanes below it (the
+/// console compiler's `WavePrefixSum` section, [`prefix_sum_section`]), the
+/// hash of lane `l ^ 63` read back through LDS (the other half, no barrier:
+/// one console wave runs in order) and the wave total (`v_readlane_b32` of
+/// the inclusive sum at lane 63). Sums wrap at 32 bits.
+fn prefix_and_lds(c: &Compaction) -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    for (s, k) in [(8, c.k1), (9, c.k2)] {
+        w.extend([sop1(s, 0x03, 255), k]); // s_mov_b32 s, literal
+    }
+    w.extend(vop3(20, 0x169, 256, 8, 0)); // v_mul_lo_u32 v20, v0, s8
+    w.push(vop2(21, 0x16, 128 + 13, 20)); // v_lshrrev_b32 v21, 13, v20
+    w.push(vop2(20, 0x1D, 256 + 20, 21)); // v_xor_b32 v20, v20, v21
+    w.extend(vop3(20, 0x169, 256 + 20, 9, 0)); // v_mul_lo_u32 v20, v20, s9
+    w.push(vop2(22, 0x1A, 130, 0)); // v_lshlrev_b32 v22, 2, v0
+    w.extend([0xD834_0000, 20 << 8 | 22]); // ds_write_b32 v22, v20
+    w.extend([vop2(23, 0x1D, 255, 22), 63 * 4]); // v_xor_b32 v23, 0xfc, v22
+    w.extend([0xD8D8_0000, 24 << 24 | 23]); // ds_read_b32 v24, v23
+    w.push(S_WAITCNT_LGKM);
+    w.push(vop1(0, 0x01, 256 + 20)); // v_mov_b32 v0, v20: the section's input
+    w.extend(prefix_sum_section()); // v2: exclusive prefix sum of v0
+    w.push(vop2(6, 0x25, 258, 20)); // v_add_nc_u32 v6, v2, v20
+    w.extend(vop3(14, 0x360, 262, 128 + 63, 0)); // v_readlane_b32 s14, v6, 63
+    w.push(vop1(7, 0x01, 14)); // v_mov_b32 v7, s14
+    for (vdata, slot) in [(20, 0), (2, 1), (24, 2), (7, 3)] {
+        w.extend(store(vdata, 4 * slot));
+    }
+    w.push(S_ENDPGM);
+    w
+}
+
+/// What [`prefix_and_lds`] stores, per thread, from the definitions alone.
+fn prefix_and_lds_reference(c: &Compaction, threads: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for wave in 0..threads / 64 {
+        let hash: Vec<u32> = (wave * 64..wave * 64 + 64).map(|t| c.hash(t)).collect();
+        let total = hash.iter().fold(0u32, |a, &h| a.wrapping_add(h));
+        let mut below = 0u32;
+        for lane in 0..64 {
+            out.extend([hash[lane], below, hash[lane ^ 63], total]);
+            below = below.wrapping_add(hash[lane]);
+        }
+    }
+    out
+}
+
+#[test]
+fn wave64_prefix_sums_and_lds_exchange_in_halves_match_a_cpu_reference() {
+    if Host::each_hardware().is_empty() {
+        eprintln!("wave64 prefix and LDS: no hardware adapter; SKIPPED, nothing compared");
+        return;
+    }
+    let (mut failed, mut runs, mut ran) = (Vec::new(), std::collections::BTreeMap::new(), 0);
+    for seed in 1..=8u32 {
+        let c = Compaction::new(seed);
+        for threads in [64u32, 128] {
+            let want = prefix_and_lds_reference(&c, threads);
+            let (wrong, adapters) =
+                compared_runs(&prefix_and_lds(&c), threads, 4 * threads, 4, &want, &[WaveForm::Halves]);
+            for a in adapters {
+                *runs.entry(a).or_insert(0u32) += 1;
+            }
+            if !wrong.is_empty() {
+                failed.push(format!(
+                    "seed {seed}, {threads} threads:\n{}",
+                    wrong.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+                ));
+            }
+            ran += 1;
+        }
+    }
+    eprintln!("wave64 prefix and LDS: {ran} programs; dispatches compared per adapter: {runs:?}");
+    assert!(!runs.is_empty() && runs.values().all(|&n| n == ran), "{runs:?}");
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
