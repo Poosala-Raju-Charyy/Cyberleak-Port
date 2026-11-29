@@ -678,6 +678,12 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        // DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER keeps occluded fragments
+        // from writing UAVs in pixel programs that request early tests.
+        if matches!(x.native.io, StageIo::Ps { db_shader_control, .. } if db_shader_control & (1 << 12) != 0)
+        {
+            s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         if let Some(keep) = keep {

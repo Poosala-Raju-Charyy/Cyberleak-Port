@@ -2081,6 +2081,7 @@ mod tests {
         words: &[u32],
         inputs: Vec<crate::native::PsInput>,
         input_addr: u32,
+        db_shader_control: u32,
         isg1: &[u8],
         osg1: &[u8],
     ) -> Result<HostShader, ShaderError> {
@@ -2093,7 +2094,7 @@ mod tests {
             io: crate::native::StageIo::Ps {
                 inputs,
                 input_addr,
-                db_shader_control: 0,
+                db_shader_control,
                 patches: vec![],
             },
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -2113,6 +2114,30 @@ mod tests {
             v.validate(&mut out.dxil.clone()).unwrap();
         }
         Ok(out)
+    }
+
+    #[test]
+    fn pixel_early_depth_preserves_the_requested_test_order() {
+        let words = [
+            0x7E00_02F2, // v_mov_b32 v0, 1.0
+            0xF800_180F, 0, // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000,
+        ];
+        let inputs = rows(&[], true);
+        let outputs = rows(&[("SV_Target", 16, false)], false);
+        for z_order in [0, 1 << 4, 2 << 4, 3 << 4] {
+            let translate = |control| {
+                let shader = emit_pixel(&words, vec![], 0, control, &inputs, &outputs).unwrap();
+                let host = Container::parse(&shader.dxil).unwrap();
+                let features = host.part(FourCC::SFI0).unwrap().data.to_vec();
+                (module_shader_flags(&shader.dxil), features)
+            };
+            let (late, features) = translate(z_order);
+            assert_eq!(late & (1 << 3), 0);
+            let (early, early_features) = translate(z_order | (1 << 12));
+            assert_eq!(early, late | (1 << 3));
+            assert_eq!(early_features, features);
+        }
     }
 
     /// A float4 element per row (16-bit ones declared so in the part).
@@ -2176,7 +2201,7 @@ mod tests {
             ];
             let isg1 = rows(&[("TEXCOORD", 0, true)], true);
             let osg1 = rows(&[("SV_Target", 16, false)], false);
-            emit_pixel(&words, vec![texcoord(true)], 1 << 1, &isg1, &osg1)
+            emit_pixel(&words, vec![texcoord(true)], 1 << 1, 0, &isg1, &osg1)
         };
         program(0x7E08_1702).unwrap(); // v_cvt_f32_f16 v4, v2
         program(0x3408_0490).unwrap(); // v_lshlrev_b32 v4, 16, v2
@@ -2208,7 +2233,7 @@ mod tests {
             ]);
             let isg1 = rows(&[("SV_Position", 3, false)], true);
             let osg1 = rows(&[("SV_Target", 16, false), ("SV_Target", 16, false)], false);
-            emit_pixel(&words, vec![], 1 << 8, &isg1, &osg1)
+            emit_pixel(&words, vec![], 1 << 8, 0, &isg1, &osg1)
         };
         program(&[]).unwrap();
         let e = program(&[0xBEFE_0300]).unwrap_err(); // s_mov_b32 exec_lo, s0
@@ -2238,7 +2263,7 @@ mod tests {
             ]);
             let isg1 = rows(&[("TEXCOORD", 0, false), ("SV_Position", 3, false)], true);
             let osg1 = rows(&[("SV_Target", 16, false)], false);
-            emit_pixel(&words, vec![texcoord(false)], 1 << 1 | 1 << 8, &isg1, &osg1)
+            emit_pixel(&words, vec![texcoord(false)], 1 << 1 | 1 << 8, 0, &isg1, &osg1)
         };
         program(&[0x8A7E_7E00]).unwrap(); // s_andn2_b32 exec_lo, s0, exec_lo
         let e = program(&[]).unwrap_err();
@@ -2271,7 +2296,7 @@ mod tests {
             0x0202_0202, // exp mrt0, v2, v2, v2, v2 done vm
             0xBF81_0000,
         ];
-        emit_pixel(&words, vec![texcoord(false)], 1 << 1, &isg1, &osg1).unwrap();
+        emit_pixel(&words, vec![texcoord(false)], 1 << 1, 0, &isg1, &osg1).unwrap();
     }
 
     /// An unread float input packed beside the front face (as console
@@ -2311,7 +2336,7 @@ mod tests {
             row: 1,
             ..texcoord(false)
         };
-        emit_pixel(&words, vec![color], 1 << 1, &isg1, &osg1).unwrap();
+        emit_pixel(&words, vec![color], 1 << 1, 0, &isg1, &osg1).unwrap();
     }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
