@@ -591,12 +591,12 @@ mod tests {
         assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, OPTIONS));
         assert_eq!(
             *build(),
-            key(
+            translator_key(&key(
                 victory_shader::SOURCE_HASH,
                 ENCODING,
                 victory_shader::emit::loop_limit(),
                 options(),
-            )
+            ))
         );
         assert_eq!(options().host_wave32, host_wave32());
         assert!(options().view_marks);
