@@ -200,11 +200,11 @@ fn open(device: &ID3D12Device1, blob: Vec<u8>) -> Option<Library> {
 fn tag(blob: &[u8]) -> String {
     let limit = victory_shader::emit::loop_limit().to_le_bytes();
     let (views, title) = victory_shader::emit::view_heap();
-    let translator = victory_shader::SOURCE_HASH.as_bytes();
+    let translator = crate::shader_cache::translator_key(blake3::hash(victory_shader::SOURCE_HASH.as_bytes()).as_bytes());
     let mut h = blake3::Hasher::new();
     for part in [
         blob,
-        translator,
+        &translator,
         include_bytes!("../shader_cache.rs"),
         &limit,
         &views.to_le_bytes(),

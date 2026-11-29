@@ -31,6 +31,7 @@ diagnostics = []
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
+wave_shader = { package = "victory-shader", git = "https://github.com/tyr0nsur/PortVI", rev = "e8c311a28c9c09605037b548440e4a4d816d8de7" }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",

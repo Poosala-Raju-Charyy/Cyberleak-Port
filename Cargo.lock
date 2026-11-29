@@ -658,7 +658,7 @@ dependencies = [
  "victory-hle",
  "victory-loader",
  "victory-pe",
- "victory-shader",
+ "victory-shader 0.1.0",
  "walkdir",
 ]
 
@@ -700,7 +700,8 @@ dependencies = [
  "tracing",
  "victory-formats",
  "victory-pipeline",
- "victory-shader",
+ "victory-shader 0.1.0",
+ "victory-shader 0.1.0 (git+https://github.com/tyr0nsur/PortVI?rev=e8c311a28c9c09605037b548440e4a4d816d8de7)",
  "windows",
  "windows-sys",
 ]
@@ -762,6 +763,16 @@ dependencies = [
  "miniz_oxide",
  "thiserror",
  "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "victory-shader"
+version = "0.1.0"
+source = "git+https://github.com/tyr0nsur/PortVI?rev=e8c311a28c9c09605037b548440e4a4d816d8de7#e8c311a28c9c09605037b548440e4a4d816d8de7"
+dependencies = [
+ "miniz_oxide",
+ "thiserror",
  "windows-sys",
 ]
 

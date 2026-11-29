@@ -23,6 +23,8 @@ use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, Options, StaticSampler, UserData};
 use victory_shader::{HwStage, RootType};
 
+mod wave_fallback;
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -89,11 +91,24 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit, options())
+        let native = key(victory_shader::SOURCE_HASH, ENCODING, limit, options());
+        translator_key(&native)
     })
 }
 
 /// This file, whose `encode` and `decode` define the entries.
+pub(crate) fn translator_key(native: &[u8; 32]) -> [u8; 32] {
+    if !wave_fallback::enabled() {
+        return *native;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(native);
+    h.update(wave_shader::SOURCE_HASH.as_bytes());
+    h.update(include_bytes!("shader_cache/wave_fallback.rs"));
+    *h.finalize().as_bytes()
+}
+
+/// Source of the on-disk encoding.
 const ENCODING: &[u8] = include_bytes!("shader_cache.rs");
 
 fn key(translator: &str, encoding: &[u8], limit: u32, options: Options) -> [u8; 32] {
@@ -137,7 +152,9 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     // (`crate::shadow::copy_back_marks`).
     let options = options();
     let translate = |c: &[u8]| victory_shader::emit::with_view_heap(profile.0, profile.1, || {
-        victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string())
+        victory_shader::emit::translate_with(c, options)
+            .map_err(|e| e.to_string())
+            .or_else(|error| wave_fallback::retry(c, profile, options, error))
     });
     match CACHE.get() {
         Some(cache) => cached(cache, &host_build(build(), profile), container, translate),
