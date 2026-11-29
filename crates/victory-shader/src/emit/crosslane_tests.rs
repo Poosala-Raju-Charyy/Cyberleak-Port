@@ -960,6 +960,8 @@ fn pixel_quad_swizzle_and_dpp_validate_and_create_pipeline() {
             fi: false,
         },
     ));
+    // DPP8 uses independent selectors for its lower and upper quads.
+    w.extend_from_slice(&v_mov_b32_dpp8(1, 1, [1, 0, 3, 2, 6, 7, 4, 5], false));
     // Guarded quad swizzle under narrowed EXEC.
     w.push(s_mov_b32(12, EXEC_LO));
     w.push(v_cmpx_eq_u32_imm(0, 0));
