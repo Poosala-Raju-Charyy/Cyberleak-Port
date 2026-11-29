@@ -333,6 +333,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "portvi-wave-shader"
+version = "0.1.0"
+source = "git+https://github.com/tyr0nsur/PortVI?rev=f6a71443cad67d4ddac38690ead7d95c86cf2819#f6a71443cad67d4ddac38690ead7d95c86cf2819"
+dependencies = [
+ "miniz_oxide",
+ "thiserror",
+ "windows-sys",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -658,7 +668,7 @@ dependencies = [
  "victory-hle",
  "victory-loader",
  "victory-pe",
- "victory-shader 0.1.0",
+ "victory-shader",
  "walkdir",
 ]
 
@@ -696,12 +706,12 @@ dependencies = [
  "anyhow",
  "blake3",
  "miniz_oxide",
+ "portvi-wave-shader",
  "tempfile",
  "tracing",
  "victory-formats",
  "victory-pipeline",
- "victory-shader 0.1.0",
- "victory-shader 0.1.0 (git+https://github.com/tyr0nsur/PortVI?rev=e8c311a28c9c09605037b548440e4a4d816d8de7)",
+ "victory-shader",
  "windows",
  "windows-sys",
 ]
@@ -763,16 +773,6 @@ dependencies = [
  "miniz_oxide",
  "thiserror",
  "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "victory-shader"
-version = "0.1.0"
-source = "git+https://github.com/tyr0nsur/PortVI?rev=e8c311a28c9c09605037b548440e4a4d816d8de7#e8c311a28c9c09605037b548440e4a4d816d8de7"
-dependencies = [
- "miniz_oxide",
- "thiserror",
  "windows-sys",
 ]
 

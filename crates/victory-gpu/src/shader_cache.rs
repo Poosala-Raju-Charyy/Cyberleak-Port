@@ -96,7 +96,7 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
-/// This file, whose `encode` and `decode` define the entries.
+/// Includes the alternate compiler and its adapter whenever the retry is enabled.
 pub(crate) fn translator_key(native: &[u8; 32]) -> [u8; 32] {
     if !wave_fallback::enabled() {
         return *native;

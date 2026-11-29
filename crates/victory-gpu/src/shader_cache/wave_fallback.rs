@@ -18,7 +18,8 @@ const PROGRAMS: [&str; 9] = [
 
 pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_NINE_WAVE_FALLBACK").is_some_and(|v| v == "1"))
+    *ENABLED
+        .get_or_init(|| std::env::var_os("VICTORY_NINE_WAVE_FALLBACK").is_some_and(|v| v == "1"))
 }
 
 pub(super) fn retry(
@@ -41,29 +42,64 @@ pub(super) fn retry(
     };
     let shader = wave_shader::emit::with_view_heap(profile.0, profile.1, || {
         wave_shader::emit::translate_with(container, options)
-    }).map_err(|e| format!("{original}; wave-wide retry: {e}"))?;
+    })
+    .map_err(|e| format!("{original}; wave-wide retry: {e}"))?;
     if shader.stage != wave_shader::HwStage::Cs {
         return Err(original);
     }
-    let user_data = shader.user_data.into_iter().map(|u| {
-        let root = match u.root {
-            wave_shader::RootType::Table => RootType::Table,
-            wave_shader::RootType::Constants => RootType::Constants,
-            _ => return Err(format!("unexpected root parameter in wave-wide compute shader {hash}")),
-        };
-        Ok(UserData { index: u.index, slot: u.slot, root, dword: u.dword })
-    }).collect::<Result<_, String>>()?;
-    let static_samplers = shader.static_samplers.into_iter().map(|s| StaticSampler {
-        filter: s.filter, address: s.address, mip_lod_bias: s.mip_lod_bias,
-        max_anisotropy: s.max_anisotropy, comparison: s.comparison, border: s.border,
-        min_lod: s.min_lod, max_lod: s.max_lod,
-    }).collect();
-    tracing::info!(hash = &hash[..16], "translated compute shader with wave-wide fallback");
+    let user_data = shader
+        .user_data
+        .into_iter()
+        .map(|u| {
+            let root = match u.root {
+                wave_shader::RootType::Table => RootType::Table,
+                wave_shader::RootType::Constants => RootType::Constants,
+                _ => {
+                    return Err(format!(
+                        "unexpected root parameter in wave-wide compute shader {hash}"
+                    ));
+                }
+            };
+            Ok(UserData {
+                index: u.index,
+                slot: u.slot,
+                root,
+                dword: u.dword,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let static_samplers = shader
+        .static_samplers
+        .into_iter()
+        .map(|s| StaticSampler {
+            filter: s.filter,
+            address: s.address,
+            mip_lod_bias: s.mip_lod_bias,
+            max_anisotropy: s.max_anisotropy,
+            comparison: s.comparison,
+            border: s.border,
+            min_lod: s.min_lod,
+            max_lod: s.max_lod,
+        })
+        .collect();
+    tracing::info!(
+        hash = &hash[..16],
+        "translated compute shader with wave-wide fallback"
+    );
     Ok(HostShader {
-        stage: HwStage::Cs, dxil: shader.dxil, user_data, samplers: shader.samplers,
-        static_samplers, root_cbvs: shader.root_cbvs, root_srvs: shader.root_srvs,
-        root_uavs: shader.root_uavs, memory: shader.memory, memory_writes: shader.memory_writes,
-        view_addresses: shader.view_addresses, heap: shader.heap,
-        heap_writes: shader.heap_writes, view_marks: shader.view_marks,
+        stage: HwStage::Cs,
+        dxil: shader.dxil,
+        user_data,
+        samplers: shader.samplers,
+        static_samplers,
+        root_cbvs: shader.root_cbvs,
+        root_srvs: shader.root_srvs,
+        root_uavs: shader.root_uavs,
+        memory: shader.memory,
+        memory_writes: shader.memory_writes,
+        view_addresses: shader.view_addresses,
+        heap: shader.heap,
+        heap_writes: shader.heap_writes,
+        view_marks: shader.view_marks,
     })
 }
