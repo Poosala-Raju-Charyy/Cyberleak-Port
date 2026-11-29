@@ -241,6 +241,19 @@ fn parse_display_mode(value: &str) -> Option<(u32, u32)> {
     (fits(w) && fits(h)).then_some((w, h))
 }
 
+/// Optional host swap-chain size, independent of the size of the title's planes.
+pub(crate) fn present_size() -> Option<(u32, u32)> {
+    static SIZE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let requested = std::env::var("VICTORY_PRESENT_SIZE").ok()?;
+        let size = parse_display_mode(&requested);
+        if size.is_none() {
+            tracing::warn!(%requested, "invalid VICTORY_PRESENT_SIZE");
+        }
+        size
+    })
+}
+
 /// The size of the one listed mode: `VICTORY_DISPLAY_MODE=WIDTHxHEIGHT`
 /// (opt-in, read once per process) or 3840x2160. Unlike `VICTORY_WINDOW_MAX`
 /// this changes what the title is told the display is, so a title that sizes

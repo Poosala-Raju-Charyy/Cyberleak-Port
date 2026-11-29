@@ -3609,7 +3609,10 @@ impl Host {
                 }
             }
         }
-        let mut composite = selected.len() > 1 || !primary_format.direct;
+        let source_size = (primary_desc.Width as u32, primary_desc.Height);
+        let output_size = crate::dxgi::present_size().filter(|_| primary_format.source.is_some());
+        let scaled = output_size.is_some_and(|size| size != source_size);
+        let mut composite = selected.len() > 1 || !primary_format.direct || scaled;
         let mut presentation = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         let Presentation { presenter, retry } = &mut *presentation;
         if presenter.is_none() && !retry.ready(Instant::now()) {
@@ -3643,6 +3646,11 @@ impl Host {
             let d = unsafe { tex.GetDesc() };
             width = width.max(d.Width as u32);
             height = height.max(d.Height);
+        }
+        // The existing compositor samples each plane across the output viewport.
+        // Its direct-copy fallback requires the primary resource's dimensions.
+        if composite && let Some(size) = output_size {
+            (width, height) = size;
         }
         if presenter.is_none() {
             *presenter = match retry
