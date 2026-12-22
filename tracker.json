@@ -1,0 +1,82 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "updatedAt": "2026-12-22T05:57:21Z",
+    "bannerMessage": "Tracking community recompilation and emulation efforts.",
+    "milestones": [
+      {
+        "score": 0,
+        "label": "Groundwork"
+      },
+      {
+        "score": 25,
+        "label": "Exe runs"
+      },
+      {
+        "score": 50,
+        "label": "First frame"
+      },
+      {
+        "score": 75,
+        "label": "Playable"
+      },
+      {
+        "score": 100,
+        "label": "Stable 30 FPS"
+      }
+    ]
+  },
+  "scout": {
+    "lastRun": "2026-12-22T05:57:21Z",
+    "queries": [
+      "portwatch-vi",
+      "4lwayz/portwatch-vi",
+      "gta-vi recompilation",
+      "gta6 static recompilation",
+      "gta-vi compatibility layer",
+      "gta6 binary translation"
+    ],
+    "chan": {
+      "boards": [
+        "v",
+        "vg"
+      ]
+    }
+  },
+  "projects": [
+    {
+      "id": "4lwayz/portwatch-vi",
+      "name": "portwatch-vi",
+      "owner": "4lwayz",
+      "repo": "portwatch-vi",
+      "platform": "github",
+      "url": "https://github.com/4lwayz/portwatch-vi",
+      "description": "Community tracker and leaderboard for GTA VI PC port, recompilation, and emulation efforts.",
+      "score": 10,
+      "milestone": "Groundwork",
+      "status": "active",
+      "verified": true,
+      "works": [
+        "Automated Scout repository discovery and tracker pipeline"
+      ],
+      "blockers": [
+        "Awaiting community recompilation targets"
+      ],
+      "stars": 0,
+      "forks": 0,
+      "lastCommit": "2026-12-22T05:57:21Z"
+    }
+  ],
+  "news": [
+    {
+      "id": "initial-tracker-setup",
+      "date": "2026-12-22T05:57:21Z",
+      "title": "PortWatch Instance Initialized",
+      "summary": "Configured data/tracker.json with 4lwayz/portwatch-vi and community discovery keywords."
+    }
+  ],
+  "candidates": [],
+  "flagged": [],
+  "ignored": [],
+  "dmca": []
+}
